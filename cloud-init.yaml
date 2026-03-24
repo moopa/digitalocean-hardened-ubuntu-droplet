@@ -1,0 +1,98 @@
+#cloud-config
+# DigitalOcean Ubuntu 24.04 LTS - Reusable Droplet Bootstrap
+# -----------------------------------------------------------
+# Usage: paste this file into the "User Data" field when
+# creating a droplet, or pass via the DO API as `user_data`.
+# -- 1. Non-root sudo user ----------------------------------
+users:
+  - name: ${DROPLET_USER}
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "${DROPLET_PUBLIC_KEY}"
+# -- 2. System hardening & package installs -----------------
+package_update: true
+package_upgrade: true
+packages:
+  # Pre-installed on DO Ubuntu 24.04: curl, wget, git, unzip, ufw,
+  # ca-certificates, gnupg, apt-transport-https, lsb-release, snap, lxd
+  # Only listing what is NOT pre-installed:
+  - fail2ban
+  - ufw
+  - unattended-upgrades
+# -- 3. Main setup script -----------------------------------
+runcmd:
+  # -- Disable root SSH login, password auth & set custom port
+  - mkdir -p /etc/ssh/sshd_config.d
+  - |
+    cat > /etc/ssh/sshd_config.d/10-bootstrap.conf <<EOF
+    Port ${SSH_PORT}
+    PermitRootLogin no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    ChallengeResponseAuthentication no
+    PubkeyAuthentication yes
+    # AllowUsers ${DROPLET_USER}
+    EOF
+  - sshd -t
+  - systemctl stop ssh.socket || true
+  - systemctl disable ssh.socket || true
+  - systemctl enable ssh.service
+  - systemctl restart ssh.service
+  # -- UFW firewall -----------------------------------------
+  - ufw allow ${SSH_PORT}/tcp comment 'SSH'
+  - ufw allow 80/tcp comment 'HTTP'
+  - ufw allow 443/tcp comment 'HTTPS'
+  - ufw --force enable
+  - ufw reload
+  # -- Fail2ban ---------------------------------------------
+  - |
+    cat > /etc/fail2ban/jail.local <<'EOF'
+    [DEFAULT]
+    bantime  = 1h
+    findtime = 10m
+    maxretry = 10
+    backend  = systemd
+    [sshd]
+    enabled  = true
+    port     = ${SSH_PORT}
+    logpath  = %(sshd_log)s
+    EOF
+  - systemctl enable --now fail2ban
+  # -- Harden shared memory ---------------------------------
+  - echo "tmpfs /run/shm tmpfs defaults,noexec,nosuid 0 0" >> /etc/fstab
+  # -- Automatic security updates (01:00 UTC nightly) ------
+  - |
+    cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
+    Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+    };
+    Unattended-Upgrade::AutoFixInterruptedDpkg "true";
+    Unattended-Upgrade::MinimalSteps "true";
+    Unattended-Upgrade::Remove-Unused-Dependencies "true";
+    Unattended-Upgrade::Automatic-Reboot "false";
+    EOF
+  - |
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+    APT::Periodic::Update-Package-Lists "1";
+    APT::Periodic::Unattended-Upgrade "1";
+    APT::Periodic::AutocleanInterval "7";
+    EOF
+  # Disable the default apt systemd timer and replace with a fixed 01:00 UTC cron
+  - systemctl disable apt-daily.timer apt-daily-upgrade.timer
+  - systemctl stop    apt-daily.timer apt-daily-upgrade.timer
+  - |
+    echo "0 1 * * * root /usr/bin/unattended-upgrades -v >> /var/log/unattended-upgrades/cron.log 2>&1" \
+        > /etc/cron.d/unattended-upgrades-nightly
+  - chmod 644 /etc/cron.d/unattended-upgrades-nightly
+  # -- Done -------------------------------------------------
+  - echo "Bootstrap complete - $(date)" >> /var/log/cloud-init-bootstrap.log
+  - shutdown -r +1 "Rebooting after cloud-init"
+# -- 4. Final message (visible in DO console) ---------------
+final_message: |
+  Droplet is ready.
+  User: ${DROPLET_USER}  |  UFW: active  |  Fail2ban: active
+  SSH port: ${SSH_PORT}  |  Auto security updates: 01:00 UTC nightly
+  Elapsed: $UPTIME seconds
